@@ -124,8 +124,10 @@ Operations must wait a configurable minimum delay before they can be executed.
 Operations can be cancelled before execution.
 
 **Key functions:**
-- `queue(proposer, description, target, delay) → op_id` — enqueue an operation.
-- `execute(caller, op_id)` — execute after the ETA has passed.
+- `queue_call(proposer, description, target, function, args, delay, grace) → op_id` — enqueue a bound contract call.
+- `queue(proposer, description, target, delay, grace, deps) → op_id` — enqueue an approval record (no call payload).
+- `execute(caller, op_id)` — after the ETA: performs the bound call (if any) and marks the op executed atomically.
+- `get_call(op_id)` — the bound call, or `None` for approval-only ops.
 - `cancel(caller, op_id)` — cancel before execution.
 
 **States:** `Pending → Ready → Executed | Cancelled`.
@@ -210,17 +212,22 @@ With timelock (for sensitive config changes):
 
 ```
 Admin
-  │  queue("upgrade oracle to v2", target=new_addr, delay=86400)
+  │  queue_call("set oracle v2", target=registry, function=set_oracle, args=[new_addr], delay=86400)
   ▼
-router-timelock  ──►  stores op with eta = now + delay
-  │
+router-timelock  ──►  stores op + bound call with eta = now + delay
+  │                   (op_id commits to target, function and args)
   │  (24 hours pass)
   │
 Admin
   │  execute(op_id)
   ▼
-router-timelock  ──►  executes the queued operation
+router-timelock  ──►  invokes target.function(args); reverts if the call fails
 ```
+
+`queue(...)` without a call payload is an approval record only: `execute`
+marks it executed and emits `op_executed`, but performs no call — the follow-up
+action happens out of band with no on-chain binding. Use `queue_call` when the
+timelock must guarantee exactly what runs after the delay.
 
 ---
 
