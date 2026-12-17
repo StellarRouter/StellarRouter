@@ -7,6 +7,19 @@
 //! Operations can be cancelled before execution.
 //! Operations expire if not executed within `eta + grace_period_seconds`.
 //!
+//! ## Bound calls vs. approval records
+//!
+//! - `queue_call(.., target, function, args, ..)` binds an exact contract call
+//!   to the operation (the op_id commits to target, function and args).
+//!   `execute` / fast-track then perform `target.function(args)` on-chain, in
+//!   the same transaction that marks the op executed. If the call fails, the
+//!   whole execution reverts and the op stays pending.
+//! - `queue(..)` (legacy) records an approval with only a free-text
+//!   description and no payload. `execute` on such an op is an on-chain
+//!   attestation that the delay elapsed; it does NOT perform any call, and the
+//!   follow-up action must be done out of band. Use `queue_call` whenever the
+//!   timelock must guarantee *what* runs after the delay.
+//!
 //! ## Fast-Track Emergency Execution
 //!
 //! An emergency council of M-of-N members may bypass the normal delay by
@@ -21,7 +34,8 @@
 //!
 //! ## Events (past tense, snake_case)
 //! - `op_queued`              — Operation queued (op_id, target, eta, grace_period_seconds)
-//! - `op_executed`            — Operation executed (op_id, target)
+//! - `op_executed`            — Operation executed (op_id, target); for bound
+//!                              calls this is emitted after the call succeeded
 //! - `op_cancelled`           — Operation cancelled (op_id)
 //! - `op_description_updated` — Operation description updated (op_id, new_description)
 //! - `council_updated`        — Council batch-replaced (required, council)
@@ -35,7 +49,7 @@
 use router_common::{EVENT_ADMIN_TRANSFERRED, EVENT_OP_QUEUED};
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, xdr::ToXdr, Address, Bytes, Env, String,
-    Symbol, Vec,
+    Symbol, Val, Vec,
 };
 
 // ── Storage Keys ──────────────────────────────────────────────────────────────
@@ -50,6 +64,8 @@ pub enum DataKey {
     EmergencyCouncil,
     RequiredApprovals,
     FastTrackApprovals(Bytes),
+    /// The contract call bound to an op queued via `queue_call`.
+    Call(Bytes),
 }
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -65,6 +81,14 @@ pub struct Op {
     pub grace_period_seconds: u64,
     pub executed: bool,
     pub cancelled: bool,
+}
+
+/// The exact call an operation performs on `Op::target` when executed.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueuedCall {
+    pub function: Symbol,
+    pub args: Vec<Val>,
 }
 
 /// Human-readable status of a timelock operation.
@@ -132,7 +156,12 @@ impl RouterTimelock {
         Ok(())
     }
 
-    /// Queue an operation. Returns the op_id (SHA-256 of description + target + eta).
+    /// Queue an approval record (no call payload). Returns the op_id
+    /// (SHA-256 of description + target + eta).
+    ///
+    /// Executing an op queued this way only records that the delay elapsed; it
+    /// does not invoke `target`. Use [`queue_call`](Self::queue_call) to bind
+    /// and execute a specific contract call.
     ///
     /// `grace_period_seconds` is the window after `eta` during which the operation
     /// may be executed. After `eta + grace_period_seconds` it is considered expired.
@@ -147,56 +176,36 @@ impl RouterTimelock {
         grace_period_seconds: u64,
         _deps: Vec<Bytes>,
     ) -> Result<Bytes, TimelockError> {
-        proposer.require_auth();
-        Self::require_admin(&env, &proposer)?;
+        Self::queue_internal(&env, proposer, description, target, None, delay, grace_period_seconds)
+    }
 
-        let min_delay: u64 = env
-            .storage()
-            .instance()
-            .get(&DataKey::MinDelay)
-            .ok_or(TimelockError::NotInitialized)?;
-
-        if delay < min_delay {
-            return Err(TimelockError::DelayTooShort);
-        }
-
-        let eta = env.ledger().timestamp() + delay;
-
-        let mut preimage = Bytes::new(&env);
-        preimage.append(&description.clone().to_xdr(&env));
-        preimage.append(&target.clone().to_xdr(&env));
-        preimage.append(&Bytes::from_array(&env, &eta.to_be_bytes()));
-
-        let op_id: Bytes = env.crypto().sha256(&preimage).into();
-
-        env.storage().instance().set(
-            &DataKey::Op(op_id.clone()),
-            &Op {
-                proposer,
-                description,
-                target: target.clone(),
-                eta,
-                grace_period_seconds,
-                executed: false,
-                cancelled: false,
-            },
-        );
-
-        let count: u64 = env
-            .storage()
-            .instance()
-            .get(&DataKey::PendingCount)
-            .unwrap_or(0);
-        env.storage()
-            .instance()
-            .set(&DataKey::PendingCount, &(count + 1));
-
-        env.events().publish(
-            (Symbol::new(&env, EVENT_OP_QUEUED),),
-            (op_id.clone(), target, eta, grace_period_seconds),
-        );
-
-        Ok(op_id)
+    /// Queue an operation that, once executed, calls `target.function(args)`.
+    ///
+    /// The returned op_id is SHA-256 of description + target + eta + function +
+    /// args, so the queued call cannot be altered after queueing. `execute` (or
+    /// fast-track) performs exactly this call; if it fails, execution reverts
+    /// and the op remains pending.
+    ///
+    /// Emits `op_queued` with `(op_id, target, eta, grace_period_seconds)`.
+    pub fn queue_call(
+        env: Env,
+        proposer: Address,
+        description: String,
+        target: Address,
+        function: Symbol,
+        args: Vec<Val>,
+        delay: u64,
+        grace_period_seconds: u64,
+    ) -> Result<Bytes, TimelockError> {
+        Self::queue_internal(
+            &env,
+            proposer,
+            description,
+            target,
+            Some(QueuedCall { function, args }),
+            delay,
+            grace_period_seconds,
+        )
     }
 
     /// Cancel a queued operation before it is executed.
@@ -253,6 +262,8 @@ impl RouterTimelock {
             return Err(TimelockError::Expired);
         }
 
+        // Effects before interaction: mark executed first so the bound call
+        // cannot re-enter and execute the same op twice.
         op.executed = true;
         env.storage()
             .instance()
@@ -260,10 +271,17 @@ impl RouterTimelock {
 
         Self::decrement_pending(&env);
 
+        Self::perform_call(&env, &op_id, &op.target);
+
         env.events()
             .publish((Symbol::new(&env, "op_executed"),), (op_id, op.target));
 
         Ok(())
+    }
+
+    /// Returns the call bound to `op_id`, or `None` for approval-only ops.
+    pub fn get_call(env: Env, op_id: Bytes) -> Option<QueuedCall> {
+        env.storage().instance().get(&DataKey::Call(op_id))
     }
 
     /// Update the description of a pending (not yet executed or cancelled) operation.
@@ -507,6 +525,8 @@ impl RouterTimelock {
 
             Self::decrement_pending(&env);
 
+            Self::perform_call(&env, &op_id, &op.target);
+
             env.events().publish(
                 (Symbol::new(&env, "critical_fast_tracked"),),
                 (op_id, op.target, approvals.len()),
@@ -657,6 +677,84 @@ impl RouterTimelock {
     }
 
     // ── Internal helpers ──────────────────────────────────────────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    fn queue_internal(
+        env: &Env,
+        proposer: Address,
+        description: String,
+        target: Address,
+        call: Option<QueuedCall>,
+        delay: u64,
+        grace_period_seconds: u64,
+    ) -> Result<Bytes, TimelockError> {
+        proposer.require_auth();
+        Self::require_admin(env, &proposer)?;
+
+        let min_delay: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MinDelay)
+            .ok_or(TimelockError::NotInitialized)?;
+
+        if delay < min_delay {
+            return Err(TimelockError::DelayTooShort);
+        }
+
+        let eta = env.ledger().timestamp() + delay;
+
+        let mut preimage = Bytes::new(env);
+        preimage.append(&description.clone().to_xdr(env));
+        preimage.append(&target.clone().to_xdr(env));
+        preimage.append(&Bytes::from_array(env, &eta.to_be_bytes()));
+        if let Some(c) = &call {
+            preimage.append(&c.function.clone().to_xdr(env));
+            preimage.append(&c.args.clone().to_xdr(env));
+        }
+
+        let op_id: Bytes = env.crypto().sha256(&preimage).into();
+
+        env.storage().instance().set(
+            &DataKey::Op(op_id.clone()),
+            &Op {
+                proposer,
+                description,
+                target: target.clone(),
+                eta,
+                grace_period_seconds,
+                executed: false,
+                cancelled: false,
+            },
+        );
+        if let Some(c) = call {
+            env.storage().instance().set(&DataKey::Call(op_id.clone()), &c);
+        }
+
+        let count: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingCount)
+            .unwrap_or(0);
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingCount, &(count + 1));
+
+        env.events().publish(
+            (Symbol::new(env, EVENT_OP_QUEUED),),
+            (op_id.clone(), target, eta, grace_period_seconds),
+        );
+
+        Ok(op_id)
+    }
+
+    /// Invokes the call bound to `op_id` (if any) on `target`. A failing call
+    /// traps, reverting the whole execution so the op stays pending.
+    fn perform_call(env: &Env, op_id: &Bytes, target: &Address) {
+        let call: Option<QueuedCall> = env.storage().instance().get(&DataKey::Call(op_id.clone()));
+        if let Some(c) = call {
+            env.invoke_contract::<Val>(target, &c.function, c.args);
+        }
+    }
 
     fn require_admin(env: &Env, caller: &Address) -> Result<(), TimelockError> {
         let admin: Address = env
@@ -1736,5 +1834,120 @@ mod tests {
             client.get_op(&op_id).unwrap().executed,
             "fast-track should execute before ETA"
         );
+    }
+
+    // ── bound calls (issue #91) ───────────────────────────────────────────────
+
+    mod bound_target {
+        use soroban_sdk::{contract, contractimpl, symbol_short, Env};
+
+        #[contract]
+        pub struct BoundTarget;
+
+        #[contractimpl]
+        impl BoundTarget {
+            pub fn set_value(env: Env, v: u32) {
+                if v == 0 {
+                    panic!("zero rejected");
+                }
+                env.storage().instance().set(&symbol_short!("v"), &v);
+            }
+
+            pub fn value(env: Env) -> u32 {
+                env.storage().instance().get(&symbol_short!("v")).unwrap_or(0)
+            }
+        }
+    }
+
+    fn queue_set_value(
+        env: &Env,
+        admin: &Address,
+        client: &RouterTimelockClient<'static>,
+        v: u32,
+    ) -> (Bytes, bound_target::BoundTargetClient<'static>) {
+        let target = env.register_contract(None, bound_target::BoundTarget);
+        let mut args: Vec<Val> = Vec::new(env);
+        args.push_back(v.into_val(env));
+        let op_id = client.queue_call(
+            admin,
+            &String::from_str(env, "set value"),
+            &target,
+            &Symbol::new(env, "set_value"),
+            &args,
+            &3600,
+            &GRACE,
+        );
+        (op_id, bound_target::BoundTargetClient::new(env, &target))
+    }
+
+    #[test]
+    fn test_execute_invokes_bound_call() {
+        let (env, admin, client) = setup();
+        let (op_id, target) = queue_set_value(&env, &admin, &client, 42);
+        assert_eq!(client.get_call(&op_id).unwrap().function, Symbol::new(&env, "set_value"));
+        assert_eq!(target.value(), 0);
+
+        env.ledger().with_mut(|l| l.timestamp += 3600);
+        client.execute(&admin, &op_id);
+
+        assert_eq!(target.value(), 42);
+        assert_eq!(client.get_operation_status(&op_id), Some(OperationStatus::Executed));
+        assert_eq!(client.get_pending_op_count(), 0);
+    }
+
+    #[test]
+    fn test_bound_call_not_invoked_before_eta() {
+        let (env, admin, client) = setup();
+        let (op_id, target) = queue_set_value(&env, &admin, &client, 7);
+        assert_eq!(client.try_execute(&admin, &op_id), Err(Ok(TimelockError::NotReady)));
+        assert_eq!(target.value(), 0);
+    }
+
+    #[test]
+    fn test_failing_bound_call_reverts_execution() {
+        let (env, admin, client) = setup();
+        let (op_id, target) = queue_set_value(&env, &admin, &client, 0);
+        env.ledger().with_mut(|l| l.timestamp += 3600);
+
+        assert!(client.try_execute(&admin, &op_id).is_err());
+        assert_eq!(target.value(), 0);
+        assert_eq!(client.get_operation_status(&op_id), Some(OperationStatus::Ready));
+        assert_eq!(client.get_pending_op_count(), 1);
+    }
+
+    #[test]
+    fn test_op_id_commits_to_call_payload() {
+        let (env, admin, client) = setup();
+        let (a, _) = queue_set_value(&env, &admin, &client, 1);
+        let (b, _) = queue_set_value(&env, &admin, &client, 2);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn test_fast_track_invokes_bound_call() {
+        let (env, admin, client, m1, m2, _m3) = setup_with_council();
+        let (op_id, target) = queue_set_value(&env, &admin, &client, 9);
+        client.fast_track_approve(&m1, &op_id);
+        assert_eq!(target.value(), 0);
+        client.fast_track_approve(&m2, &op_id);
+        assert_eq!(target.value(), 9);
+    }
+
+    #[test]
+    fn test_legacy_queue_has_no_call_payload() {
+        let (env, admin, client) = setup();
+        let target = Address::generate(&env);
+        let op_id = client.queue(
+            &admin,
+            &String::from_str(&env, "approval only"),
+            &target,
+            &3600,
+            &GRACE,
+            &Vec::new(&env),
+        );
+        assert_eq!(client.get_call(&op_id), None);
+        env.ledger().with_mut(|l| l.timestamp += 3600);
+        client.execute(&admin, &op_id);
+        assert_eq!(client.get_operation_status(&op_id), Some(OperationStatus::Executed));
     }
 }
